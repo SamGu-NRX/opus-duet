@@ -21,6 +21,8 @@ typedef struct duet_capture duet_capture;
 typedef struct {
     uint64_t chunk_index;
     uint64_t host_ns;
+    uint32_t epoch;  /* bumps whenever chunk numbering restarts; part of the stream identity */
+    uint32_t rate;
     int16_t pcm[DUET_CHUNK_SAMPLES];
 } duet_chunk;
 

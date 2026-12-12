@@ -6,31 +6,14 @@ import os
 /// Owns every real-time object: two rings (one fed by this Mac's tap, one by the network), the
 /// capture chunker, the player and the output unit. Callers pick what feeds the player and what the
 /// timeline is; the engine keeps the hardware in step with that, including output device changes.
+///
+/// Hardware calls run on a private serial queue. Everything other threads read about the hardware
+/// comes from `Readings`, swapped whole under a lock, so no reader sees a half-updated device.
 public final class AudioEngine: @unchecked Sendable {
     public enum Feed: Equatable, Sendable {
         case local
         case network
     }
-
-    let localRing: OpaquePointer
-    let networkRing: OpaquePointer
-    let capture: OpaquePointer
-    let player: OpaquePointer
-    private let tap: SystemAudioTap
-    private let output: OutputPlayer
-    private let queue = DispatchQueue(label: "duet.engine")
-    private var deviceListener: HAL.Listener?
-    private var exclusions: [AudioObjectID] = []
-    private var wantCapture = false
-    private var wantOutput = false
-
-    /// User fine-tune for the current output device, added to its reported latency.
-    public private(set) var nudgeNs: Int64 = 0
-    public private(set) var deviceName = ""
-    public private(set) var deviceUID = ""
-    public private(set) var deviceTransport: UInt32 = 0
-    public private(set) var deviceDataSource: UInt32?
-    public var onDeviceChange: (@Sendable () -> Void)?
 
     /// Test hooks: play to a named device instead of the default, and tap only the given processes.
     public struct Overrides: Sendable {
@@ -41,7 +24,38 @@ public final class AudioEngine: @unchecked Sendable {
             self.tapOnlyPIDs = tapOnlyPIDs
         }
     }
+
+    public struct Readings: Sendable {
+        public var deviceName = ""
+        public var deviceUID = ""
+        public var deviceDataSource: UInt32?
+        public var reportedLatencyNs: Int64 = 0
+        public var leadNs: Int64 = 0
+        public var outputRunning = false
+        public var captureRunning = false
+        public var captureRate: Double = 48000
+    }
+
+    let localRing: OpaquePointer
+    let networkRing: OpaquePointer
+    let capture: OpaquePointer
+    let player: OpaquePointer
+    private let tap: SystemAudioTap
+    private let output: OutputPlayer
     private let overrides: Overrides
+    private let queue = DispatchQueue(label: "duet.engine")
+    private var deviceListener: HAL.Listener?
+
+    // engine-queue state
+    private var exclusions: [AudioObjectID] = []
+    private var wantCapture = false
+    private var wantOutput = false
+    private var selfProcess: AudioObjectID?
+
+    private let readings = OSAllocatedUnfairLock(initialState: Readings())
+    private let timing = OSAllocatedUnfairLock(initialState: (offset: Int64(0), delay: Int64(0), nudge: Int64(0)))
+    private let busySince = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    public var onDeviceChange: (@Sendable () -> Void)?
 
     public init(overrides: Overrides = Overrides()) {
         self.overrides = overrides
@@ -52,25 +66,27 @@ public final class AudioEngine: @unchecked Sendable {
         tap = SystemAudioTap(capture: capture)
         output = OutputPlayer(player: player)
         duet_capture_set_local_ring(capture, localRing)
-        refreshDeviceInfo()
-        deviceListener = HAL.listen(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, queue: queue) { [weak self] in
-            self?.defaultDeviceChanged()
+        queue.async { [self] in
+            refreshDevice()
+            deviceListener = HAL.listen(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, queue: queue) { [weak self] in
+                self?.defaultDeviceChanged()
+            }
         }
     }
 
-    // MARK: control (any thread; hardware work is serialized on the engine queue)
+    // MARK: control (any thread)
 
-    /// Taps everything this Mac plays except Duet itself and `processes`. Asynchronous: the HAL
-    /// can take tens of milliseconds, and callers on the network queue must never wait on it.
+    /// Taps everything this Mac plays except Duet itself and `processes`, muting it at the speakers.
+    /// Only runs while output runs, so a muted tap never leaves the Mac silent.
     public func setCapture(_ on: Bool, excluding processes: [AudioObjectID] = []) {
         queue.async { [self] in
             exclusions = processes
             if on == wantCapture {
-                if on { tap.updateExclusions(fullExclusions()) }
+                if on, tap.isRunning, let excluded = fullExclusions() { tap.updateExclusions(excluded) }
                 return
             }
             wantCapture = on
-            applyCapture()
+            hardware(applyCapture)
         }
     }
 
@@ -78,40 +94,47 @@ public final class AudioEngine: @unchecked Sendable {
         queue.async { [self] in
             guard on != wantOutput else { return }
             wantOutput = on
-            applyOutput()
+            hardware(applyOutput)
+            hardware(applyCapture)
         }
-    }
-
-    /// Runs `body` after every control call issued so far has reached the hardware.
-    public func sync<T>(_ body: () -> T) -> T { queue.sync(execute: body) }
-
-    private func fullExclusions() -> [AudioObjectID] {
-        var all = exclusions
-        if let me = HAL.processObject(pid: getpid()) { all.append(me) }
-        return all
     }
 
     public func setOutbox(_ on: Bool) { duet_capture_set_outbox_enabled(capture, on) }
 
     public func setFeed(_ feed: Feed) {
         duet_player_set_ring(player, feed == .local ? localRing : networkRing)
-        if feed == .local { duet_player_set_stream_rate(player, tap.sampleRate) }
+        if feed == .local { duet_player_set_stream_rate(player, readings.withLock { $0.captureRate }) }
     }
 
     public func setTiming(offsetNs: Int64, delayNs: Int64) {
-        duet_player_set_timing(player, offsetNs, delayNs, outputLatencyNs)
-        lastTiming = (offsetNs, delayNs)
+        timing.withLock {
+            $0.offset = offsetNs
+            $0.delay = delayNs
+        }
+        pushTiming()
     }
-    private var lastTiming: (Int64, Int64) = (0, 0)
 
     public func setNudge(_ ns: Int64) {
-        nudgeNs = ns
-        setTiming(offsetNs: lastTiming.0, delayNs: lastTiming.1)
+        timing.withLock { $0.nudge = ns }
+        pushTiming()
     }
 
     public func setActive(_ on: Bool) { duet_player_set_active(player, on) }
     public func setMuffle(_ amount: Float) { duet_player_set_muffle(player, amount) }
     public func setGain(_ gain: Float) { duet_player_set_gain(player, gain) }
+
+    /// Waits (bounded) for queued hardware work, for orderly shutdown.
+    public func drain(timeout: TimeInterval) {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { done.signal() }
+        _ = done.wait(timeout: .now() + timeout)
+    }
+
+    private func pushTiming() {
+        let t = timing.withLock { $0 }
+        let latency = readings.withLock { $0.reportedLatencyNs }
+        duet_player_set_timing(player, t.offset, t.delay, latency + t.nudge)
+    }
 
     // MARK: network feed (call from one serial queue)
 
@@ -135,26 +158,28 @@ public final class AudioEngine: @unchecked Sendable {
 
     // MARK: readings
 
-    public var captureRate: Double { tap.sampleRate }
-    /// Changes every time the tap restarts, which restarts chunk numbering.
-    public private(set) var captureEpoch: UInt32 = 0
-    public var isCapturing: Bool { queue.sync { tap.isRunning } }
+    public var current: Readings { readings.withLock { $0 } }
+    public var deviceName: String { current.deviceName }
+    public var deviceUID: String { current.deviceUID }
+    public var deviceDataSource: UInt32? { current.deviceDataSource }
+    public var captureRate: Double { current.captureRate }
+    public var nudgeNs: Int64 { timing.withLock { $0.nudge } }
     public var captureLevel: Float { duet_capture_level(capture) }
 
     /// Render timestamp to speaker for this device, nudge included.
-    public var outputLatencyNs: Int64 { output.reportedLatencyNs + nudgeNs }
+    public var outputLatencyNs: Int64 { current.reportedLatencyNs + nudgeNs }
     /// How long before its presentation a frame must be in the ring for this Mac to play it on time.
-    public var requiredLeadNs: Int64 { max(0, output.leadNs + nudgeNs) }
+    /// Zero until the output is actually running.
+    public var requiredLeadNs: Int64 {
+        let r = current
+        return r.outputRunning ? max(0, r.leadNs + nudgeNs) : 0
+    }
 
     public var stats: duet_player_stats {
         var s = duet_player_stats()
         duet_player_get_stats(player, &s)
         return s
     }
-
-    // MARK: hardware
-
-    private let busySince = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
     /// How long the current Core Audio call has been blocked. A healthy call takes milliseconds;
     /// seconds mean coreaudiod has stopped answering, which only a restart of it fixes.
@@ -163,51 +188,75 @@ public final class AudioEngine: @unchecked Sendable {
         return since == 0 ? 0 : Double(duet_now_ns() &- since) / 1e9
     }
 
+    // MARK: hardware (engine queue)
+
     private func hardware(_ body: () -> Void) {
         busySince.withLock { $0 = duet_now_ns() }
         body()
         busySince.withLock { $0 = 0 }
     }
 
-    private func applyCapture() { hardware(applyCaptureNow) }
-    private func applyOutput() { hardware(applyOutputNow) }
+    /// Duet's own process object, which every global tap must exclude or it would replay itself.
+    private func fullExclusions() -> [AudioObjectID]? {
+        if selfProcess == nil { selfProcess = HAL.processObject(pid: getpid()) }
+        guard let me = selfProcess else { return nil }
+        return exclusions + [me]
+    }
 
-    private func applyCaptureNow() {
-        if wantCapture {
-            do {
-                guard HAL.processObject(pid: getpid()) != nil else {
-                    // Without our own process object the tap would hear Duet's playback and loop it.
-                    NSLog("Duet: refusing to tap before this process has an audio object")
+    private func applyCapture() {
+        let shouldRun = wantCapture && output.isRunning
+        if shouldRun == tap.isRunning { return }
+        if !shouldRun {
+            tap.stop()
+            readings.withLock { $0.captureRunning = false }
+            return
+        }
+        do {
+            let started = duet_now_ns()
+            if let pids = overrides.tapOnlyPIDs {
+                try tap.start(including: pids.compactMap { HAL.processObject(pid: $0) })
+            } else {
+                guard let excluded = fullExclusions() else {
+                    NSLog("Duet: not tapping; this process has no audio object to exclude yet")
                     return
                 }
-                let started = duet_now_ns()
-                defer { NSLog("Duet: tap start took %.1f ms", Double(duet_now_ns() - started) / 1e6) }
-                if let pids = overrides.tapOnlyPIDs {
-                    try tap.start(including: pids.compactMap { HAL.processObject(pid: $0) })
-                } else {
-                    try tap.start(excluding: fullExclusions())
-                }
-                captureEpoch &+= 1
-                duet_player_set_stream_rate(player, tap.sampleRate)
-            } catch {
-                NSLog("Duet: tap failed: \(error)")
+                try tap.start(excluding: excluded)
             }
-        } else {
-            tap.stop()
+            NSLog("Duet: tap started in %.1f ms", Double(duet_now_ns() - started) / 1e6)
+            let rate = tap.sampleRate
+            readings.withLock {
+                $0.captureRunning = true
+                $0.captureRate = rate
+            }
+            duet_player_set_stream_rate(player, rate)
+        } catch {
+            NSLog("Duet: tap failed: \(error)")
         }
     }
 
-    private func applyOutputNow() {
-        if wantOutput {
-            do {
-                try output.start(device: try outputDevice())
-                duet_player_set_timing(player, lastTiming.0, lastTiming.1, outputLatencyNs)
-            } catch {
-                NSLog("Duet: output failed: \(error)")
+    private func applyOutput() {
+        guard wantOutput else {
+            tap.stop()
+            output.stop()
+            readings.withLock {
+                $0.outputRunning = false
+                $0.captureRunning = false
             }
-        } else {
+            return
+        }
+        do {
+            try output.start(device: try outputDevice())
+        } catch {
+            NSLog("Duet: output failed: \(error)")
             output.stop()
         }
+        let running = output.isRunning, latency = output.reportedLatencyNs, lead = output.leadNs
+        readings.withLock {
+            $0.outputRunning = running
+            $0.reportedLatencyNs = latency
+            $0.leadNs = lead
+        }
+        pushTiming()
     }
 
     private func outputDevice() throws -> AudioDeviceID {
@@ -218,18 +267,25 @@ public final class AudioEngine: @unchecked Sendable {
         return try HAL.defaultOutputDevice()
     }
 
-    private func refreshDeviceInfo() {
+    private func refreshDevice() {
         guard let device = try? outputDevice() else { return }
-        deviceName = HAL.deviceName(device)
-        deviceUID = (try? HAL.deviceUID(device)) ?? ""
-        deviceTransport = HAL.transport(device)
-        deviceDataSource = HAL.outputDataSource(device)
+        let name = HAL.deviceName(device), uid = (try? HAL.deviceUID(device)) ?? "", source = HAL.outputDataSource(device)
+        readings.withLock {
+            $0.deviceName = name
+            $0.deviceUID = uid
+            $0.deviceDataSource = source
+        }
     }
 
     private func defaultDeviceChanged() {
-        refreshDeviceInfo()
-        if wantOutput { applyOutput() }
-        if wantCapture { applyCapture() }
+        refreshDevice()
+        if wantOutput {
+            hardware {
+                tap.stop()
+                applyOutput()
+                applyCapture()
+            }
+        }
         onDeviceChange?()
     }
 }

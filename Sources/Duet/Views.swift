@@ -332,8 +332,8 @@ struct PairCard: View {
                 Spacer()
                 switch pair.stage {
                 case .compareCode where pair.incoming:
-                    Button("Not Now") { model.node.respondToPair(accept: false) }.controlSize(.small)
-                    Button("Pair") { model.node.respondToPair(accept: true) }
+                    Button("Not Now") { model.node.respondToPair(pair.peer, accept: false) }.controlSize(.small)
+                    Button("Pair") { model.node.respondToPair(pair.peer, accept: true) }
                         .controlSize(.small).keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent).tint(Palette.accent)
                 case .waitingForReply, .compareCode:

@@ -1,5 +1,6 @@
 import CoreAudio
 import Foundation
+import os
 
 /// Reports when a dictation app on this Mac has its microphone open. Core Audio notifies on every
 /// change to a process's input state, so this costs nothing while idle and reacts within a few ms.
@@ -26,14 +27,14 @@ public final class DictationMonitor: @unchecked Sendable {
     }
 
     /// Process objects of running dictation apps, for keeping their sounds out of a tap.
-    public func dictationProcesses() -> [AudioObjectID] {
-        queue.sync { Array(inputListeners.keys) }
-    }
+    public func dictationProcesses() -> [AudioObjectID] { known.withLock { $0 } }
+    private let known = OSAllocatedUnfairLock<[AudioObjectID]>(initialState: [])
 
     private func rescan() {
         let processes = HAL.processObjects().filter { Self.dictationApps.contains(HAL.processBundleID($0)) }
         let current = Set(processes)
         for gone in inputListeners.keys where !current.contains(gone) { inputListeners[gone] = nil }
+        known.withLock { $0 = processes }
         for p in processes where inputListeners[p] == nil {
             inputListeners[p] = HAL.listen(p, kAudioProcessPropertyIsRunningInput, queue: queue) { [weak self] in self?.evaluate() }
         }

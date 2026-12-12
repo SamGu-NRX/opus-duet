@@ -44,6 +44,7 @@ final class AppModel: ObservableObject {
     }
 
     func checkSoundSource() {
+        guard !settingUpSoundSource else { return }
         let needs = SoundSourceSetup.needsSetup(bundleID)
         if needs != soundSourceNeedsSetup || snap.captureBlocked == nil && needs {
             soundSourceNeedsSetup = needs
@@ -53,6 +54,7 @@ final class AppModel: ObservableObject {
 
     func setUpSoundSource() {
         settingUpSoundSource = true
+        node.setCaptureBlocked("Setting up SoundSource…")
         Task {
             _ = await SoundSourceSetup.addExclusion(bundleID: bundleID, appURL: Bundle.main.bundleURL)
             // SoundSource rebuilds its own taps as it relaunches; tapping during that stalled coreaudiod once.

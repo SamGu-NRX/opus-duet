@@ -128,9 +128,8 @@ public final class Node: @unchecked Sendable {
     }
 
     struct StreamHeader {
-        var streamID: UInt32 = 0
+        var base: UInt32 = 0
         var delayNs: UInt32 = 0
-        var rate: UInt32 = 48000
     }
 
     public let config: NodeConfig
@@ -160,6 +159,7 @@ public final class Node: @unchecked Sendable {
     private var captureBlocked: String?
 
     private var listenStreamID: UInt32 = 0
+    private var retiredStreams: [UInt32] = []
     private var listenGeneration: UInt32 = 0
     private var listenDelayNs: Int64 = 0
     private var lateChunks: UInt32 = 0
@@ -172,7 +172,6 @@ public final class Node: @unchecked Sendable {
     private let sendTargets = OSAllocatedUnfairLock<[SendTarget]>(initialState: [])
     private let streamHeader = OSAllocatedUnfairLock(initialState: StreamHeader())
     private var senderThread: Thread?
-    private let senderRunning = OSAllocatedUnfairLock(initialState: false)
 
     private var lastSnapshot: Snapshot?
     public var onSnapshot: (@Sendable (Snapshot) -> Void)?
@@ -194,6 +193,7 @@ public final class Node: @unchecked Sendable {
                 self?.queue.async { self?.applyNudge(); self?.evaluate() }
             }
             startNetwork()
+            startSender()
             dictation = DictationMonitor { [weak self] active in
                 self?.queue.async { self?.setSelfDictating(active) }
             }
@@ -206,18 +206,18 @@ public final class Node: @unchecked Sendable {
         }
     }
 
+    /// Tells friends this Mac stopped sharing and releases the hardware, waiting at most a second.
     public func stop() {
-        queue.sync {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { [self] in
             sharing = false
             for peer in peers.values where peer.key != nil { send(.state(currentState()), to: peer) }
             timer?.cancel()
-            listener?.cancel()
-            browser?.cancel()
-            connections.values.forEach { $0.cancel() }
             apply(role: .idle)
+            done.signal()
         }
-        stopSender()
-        engine.sync {}
+        _ = done.wait(timeout: .now() + 1)
+        engine.drain(timeout: 1)
     }
 
     // MARK: UI commands
@@ -289,13 +289,16 @@ public final class Node: @unchecked Sendable {
         }
     }
 
-    public func respondToPair(accept: Bool) {
+    public func respondToPair(_ id: PeerID, accept: Bool) {
         queue.async { [self] in
-            guard let incoming = incomingPair, let peer = peers[incoming.peer] else { return }
+            guard let incoming = incomingPair, incoming.peer == id, let peer = peers[incoming.peer] else { return }
             incomingPair = nil
             if accept {
                 trust(peer, key: incoming.shared)
-                send(.pairConfirm(proof: Pairing.proof(incoming.shared)), to: peer)
+                let proof = Pairing.proof(incoming.shared)
+                for delay in [0, 150, 400] {
+                    queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in self?.send(.pairConfirm(proof: proof), to: peer) }
+                }
                 pairPrompt?.stage = .done
                 pairPromptUntil = duet_now_ns() + 2_000_000_000
                 broadcastState()
@@ -534,7 +537,7 @@ public final class Node: @unchecked Sendable {
         pairPromptUntil = duet_now_ns() + 90_000_000_000
         send(.pairChallenge(name: config.name, publicKey: mine.publicKey.rawRepresentation), to: peer)
         if config.autoAcceptPairing {
-            queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in self?.respondToPair(accept: true) }
+            queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in self?.respondToPair(peer.id, accept: true) }
         }
         publish()
     }
@@ -574,6 +577,8 @@ public final class Node: @unchecked Sendable {
     private func receiveAudio(_ packet: AudioPacket, from peer: Peer) {
         guard case let .listening(host) = role, host == peer.id, peer.key != nil else { return }
         if packet.streamID != listenStreamID {
+            if retiredStreams.contains(packet.streamID) { return }
+            if listenStreamID != 0 { retiredStreams = Array((retiredStreams + [listenStreamID]).suffix(8)) }
             listenStreamID = packet.streamID
             listenGeneration &+= 1
             engine.beginNetworkStream(generation: listenGeneration, rate: Double(packet.sampleRate))
@@ -602,12 +607,9 @@ public final class Node: @unchecked Sendable {
 
     // MARK: audio out
 
+    /// One sender thread for the life of the node: the capture outbox has exactly one consumer.
     private func startSender() {
-        let running = senderRunning.withLock { r -> Bool in
-            defer { r = true }
-            return r
-        }
-        guard !running else { return }
+        guard senderThread == nil else { return }
         let thread = Thread { [weak self] in self?.senderLoop() }
         thread.name = "duet.sender"
         thread.qualityOfService = .userInteractive
@@ -615,29 +617,28 @@ public final class Node: @unchecked Sendable {
         thread.start()
     }
 
-    private func stopSender() {
-        senderRunning.withLock { $0 = false }
-        senderThread = nil
-    }
 
     private func senderLoop() {
         var chunk = duet_chunk()
         var previous: AudioChunk?
         var previousStream: UInt32 = 0
-        while senderRunning.withLock({ $0 }) {
-            guard engine.nextOutgoing(&chunk, timeoutMs: 200) else { continue }
+        while true {
+            guard engine.nextOutgoing(&chunk, timeoutMs: 500) else { continue }
             let header = streamHeader.withLock { $0 }
+            let targets = sendTargets.withLock { $0 }
+            let streamID = header.base &+ chunk.epoch
             let silent = duet_chunk_is_silent(&chunk)
             let pcm = silent ? nil : withUnsafeBytes(of: &chunk.pcm) { Data($0) }
             let current = AudioChunk(index: chunk.chunk_index, hostNs: chunk.host_ns, pcm: pcm)
-            if header.streamID != previousStream || previous.map({ $0.index + 1 != current.index }) ?? false { previous = nil }
-            let packet = AudioPacket(streamID: header.streamID, delayNs: header.delayNs, sampleRate: header.rate, chunk: current, previous: previous)
-            for target in sendTargets.withLock({ $0 }) {
+            if streamID != previousStream || previous.map({ $0.index + 1 != current.index }) ?? false { previous = nil }
+            previousStream = streamID
+            defer { previous = current }
+            guard !targets.isEmpty else { continue }
+            let packet = AudioPacket(streamID: streamID, delayNs: header.delayNs, sampleRate: chunk.rate, chunk: current, previous: previous)
+            for target in targets {
                 if config.dropAudioFraction > 0, Double.random(in: 0..<1) < config.dropAudioFraction { continue }
                 target.conn.send(content: Wire.encode(.audio(packet), from: me, key: target.key), completion: .idempotent)
             }
-            previous = current
-            previousStream = header.streamID
         }
     }
 
@@ -659,7 +660,7 @@ public final class Node: @unchecked Sendable {
         var s = PeerState()
         s.sharing = sharing
         s.shareClaim = shareClaim
-        s.streamID = shareBase &+ engine.captureEpoch
+        s.streamID = shareBase
         if case let .listening(host) = role { s.listeningTo = host.raw }
         s.dictating = selfDictating && store.state.muffleTogether
         s.muffleTogether = store.state.muffleTogether
@@ -729,6 +730,7 @@ public final class Node: @unchecked Sendable {
             if announce { broadcastState() }
         }
         if case .hosting = role { updateHosting(friends) }
+        if role == .muffling { engine.setTiming(offsetNs: 0, delayNs: engine.requiredLeadNs + 45_000_000) }
         engine.setMuffle(muffleTarget)
         publish()
     }
@@ -752,7 +754,6 @@ public final class Node: @unchecked Sendable {
             engine.setOutbox(false)
             engine.setCapture(false)
             engine.setOutput(false)
-            stopSender()
             sendTargets.withLock { $0 = [] }
         case .hosting:
             engine.setFeed(.local)
@@ -763,7 +764,6 @@ public final class Node: @unchecked Sendable {
             engine.setActive(true)
             startSender()
         case let .listening(host):
-            stopSender()
             sendTargets.withLock { $0 = [] }
             engine.setOutbox(false)
             engine.setCapture(false)
@@ -776,13 +776,11 @@ public final class Node: @unchecked Sendable {
                 send(.ping(t1: duet_now_ns()), to: peer)
             }
         case .muffling:
-            stopSender()
             sendTargets.withLock { $0 = [] }
             engine.setOutbox(false)
             engine.setFeed(.local)
             engine.setOutput(true)
             engine.setCapture(true, excluding: exclusions)
-            engine.setTiming(offsetNs: 0, delayNs: engine.requiredLeadNs + 45_000_000)
             engine.setActive(true)
         }
     }
@@ -807,9 +805,7 @@ public final class Node: @unchecked Sendable {
             delayNs = wanted
             engine.setTiming(offsetNs: 0, delayNs: delayNs)
         }
-        let streamID = shareBase &+ engine.captureEpoch
-        let rate = UInt32(engine.captureRate.rounded())
-        streamHeader.withLock { $0 = StreamHeader(streamID: streamID, delayNs: UInt32(clamping: delayNs), rate: rate) }
+        streamHeader.withLock { $0 = StreamHeader(base: shareBase, delayNs: UInt32(clamping: delayNs)) }
         let targets = listeners.compactMap { p in p.conn.flatMap { c in p.key.map { SendTarget(conn: c, key: $0) } } }
         sendTargets.withLock { $0 = targets }
     }

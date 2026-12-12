@@ -232,7 +232,8 @@ static inline int64_t floor_div(int64_t a, int64_t b) {
 }
 
 static inline const float *frame_at(duet_player *p, int64_t frame) {
-    int64_t chunk = floor_div(frame, F);
+    if (frame < 0) return NULL;
+    int64_t chunk = frame / F;
     const float *base;
     if (p->cache_index[0] == chunk) {
         base = p->cache_ptr[0];
@@ -471,6 +472,9 @@ struct duet_capture {
     uint64_t staging_host_ns;
     uint64_t next_chunk;
     double cur_rate;
+    uint32_t epoch;
+    bool have_last;
+    uint64_t expected_host_ns;
 
     duet_chunk *slots;
     uint32_t mask;
@@ -518,6 +522,8 @@ static void capture_emit(duet_capture *c) {
             duet_chunk *slot = &c->slots[head & c->mask];
             slot->chunk_index = c->next_chunk;
             slot->host_ns = c->staging_host_ns;
+            slot->epoch = c->epoch;
+            slot->rate = (uint32_t)llround(c->cur_rate);
             for (int i = 0; i < DUET_CHUNK_SAMPLES; i++) {
                 float v = c->staging[i] * 32767.0f;
                 v = v > 32767.0f ? 32767.0f : (v < -32768.0f ? -32768.0f : v);
@@ -531,17 +537,37 @@ static void capture_emit(duet_capture *c) {
     c->staged = 0;
 }
 
+static void capture_restart(duet_capture *c) {
+    c->staged = 0;
+    c->next_chunk = 0;
+    c->epoch++;
+    c->have_last = false;
+    duet_ring *ring = atomic_load_explicit(&c->local_ring, memory_order_acquire);
+    if (ring) duet_ring_begin_stream(ring, duet_ring_generation(ring) + 1);
+}
+
 void duet_capture_push(duet_capture *c, const float *in, uint32_t channels, uint32_t frames, uint64_t host_ns) {
     if (atomic_load_explicit(&c->reset_pending, memory_order_acquire)) {
         atomic_store_explicit(&c->reset_pending, false, memory_order_relaxed);
         c->cur_rate = atomic_load(&c->pending_rate);
-        c->staged = 0;
-        c->next_chunk = 0;
-        duet_ring *ring = atomic_load_explicit(&c->local_ring, memory_order_acquire);
-        if (ring) duet_ring_begin_stream(ring, duet_ring_generation(ring) + 1);
+        capture_restart(c);
     }
     if (channels == 0) return;
     double ns_per_frame = 1e9 / c->cur_rate;
+    /* Chunk numbers must stay proportional to time, or a listener's read head (which keeps moving
+       through gaps) ends up ahead of the data forever. A gap in the tap's timestamps skips numbers. */
+    if (c->have_last) {
+        int64_t gap = (int64_t)(host_ns - c->expected_host_ns);
+        if (gap < -20000000) {
+            capture_restart(c);
+        } else if (gap > 20000000) {
+            double chunk_ns = ns_per_frame * F;
+            c->staged = 0;
+            c->next_chunk += (uint64_t)llround((double)gap / chunk_ns) + 1;
+        }
+    }
+    c->have_last = true;
+    c->expected_host_ns = host_ns + (uint64_t)llround((double)frames * ns_per_frame);
     float peak = 0;
     uint32_t f = 0;
     while (f < frames) {

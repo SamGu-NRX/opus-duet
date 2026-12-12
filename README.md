@@ -7,6 +7,12 @@ Duet is a menu bar app for two or more Macs in the same room. It does two things
 
 Built by Claude Opus 5.5 (the `opus-` in the repo name). The app is about 600 KB zipped and idles at no CPU: it only taps audio while sharing, listening, or muffling.
 
+<p>
+<img src="docs/images/pair.png" width="260" alt="Pairing with a four-digit code">
+<img src="docs/images/sharing.png" width="260" alt="Sharing this Mac's audio in sync">
+<img src="docs/images/muffled.png" width="260" alt="Muffled while a friend dictates">
+</p>
+
 ## Install
 
 On each Mac:

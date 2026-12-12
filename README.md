@@ -34,7 +34,7 @@ If your menu bar is full or managed by Ice or Bartender, open Duet again from Ap
 
 Open Duet on both Macs. Each Mac lists the other under People within a couple of seconds.
 
-- Click **Pair** next to your friend's Mac. Both Macs show the same four digits. Your friend clicks **Pair** if they match.
+- Click **Pair** next to your friend's Mac. Both Macs show the same four digits. If they match, you click **Codes Match** and your friend clicks **Pair**.
 - Pairing works without shared Wi-Fi: Duet also looks over peer-to-peer Wi-Fi (the link AirDrop uses), which helps on campus networks that block devices from seeing each other.
 - Over Tailscale, Macs on the same tailnet find each other automatically. You can also type a name or address under ••• › Connect by Address.
 

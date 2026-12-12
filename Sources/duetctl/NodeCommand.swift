@@ -34,10 +34,18 @@ func runNode() {
             let want = t >= at && t < at + dictateFor
             if want != dictating { dictating = want; node.simulateDictation(want) }
         }
+        if let at = option("--reshare-at").flatMap(Double.init), shared {
+            let t = Date().timeIntervalSince(start)
+            if t >= at && t < at + 0.3 { node.setSharing(false) }
+            if t >= at + 1 && t < at + 1.3 { node.setSharing(true) }
+        }
         guard let s = latest.value else { continue }
         if wantPair, !paired, let target = s.peers.first(where: { !$0.trusted && $0.online }) {
             node.pair(with: target.id)
             paired = true
+        }
+        if wantPair, let prompt = s.pair, !prompt.incoming, prompt.stage == .compareCode {
+            node.respondToPair(prompt.peer, accept: true)
         }
         if wantShare, !shared, s.peers.contains(where: { $0.trusted && $0.online }) {
             node.setSharing(true)

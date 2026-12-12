@@ -325,7 +325,7 @@ struct PairCard: View {
                             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
                     }
                 }
-                Text(pair.incoming ? "Pair only if \(model.short(pair.name)) sees the same code." : "Accept on \(model.short(pair.name))’s Mac if the code matches.")
+                Text("Pair only if \(model.short(pair.name))’s Mac shows the same code.")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             HStack {
@@ -336,7 +336,12 @@ struct PairCard: View {
                     Button("Pair") { model.node.respondToPair(pair.peer, accept: true) }
                         .controlSize(.small).keyboardShortcut(.defaultAction)
                         .buttonStyle(.borderedProminent).tint(Palette.accent)
-                case .waitingForReply, .compareCode:
+                case .compareCode:
+                    Button("Cancel") { model.node.dismissPair() }.controlSize(.small)
+                    Button("Codes Match") { model.node.respondToPair(pair.peer, accept: true) }
+                        .controlSize(.small).keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent).tint(Palette.accent)
+                case .waitingForReply:
                     Button("Cancel") { model.node.dismissPair() }.controlSize(.small)
                 case .done, .declined:
                     EmptyView()

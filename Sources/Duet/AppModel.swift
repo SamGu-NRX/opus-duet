@@ -37,7 +37,8 @@ final class AppModel: ObservableObject {
     }
 
     private func apply(_ s: Snapshot) {
-        let newIncoming = s.pair?.incoming == true && s.pair?.stage == .compareCode && snap.pair?.peer != s.pair?.peer
+        let newIncoming = s.pair?.incoming == true && s.pair?.stage == .compareCode
+            && !(snap.pair?.peer == s.pair?.peer && snap.pair?.stage == .compareCode)
         let roleChanged = s.role != snap.role || (s.muffle > 0.05) != (snap.muffle > 0.05)
         snap = s
         if newIncoming { onIncomingPair?() }

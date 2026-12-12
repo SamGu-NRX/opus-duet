@@ -462,6 +462,7 @@ void duet_player_render(duet_player *p, float *left, float *right, uint32_t n, u
 struct duet_capture {
     _Atomic(duet_ring *) local_ring;
     _Atomic bool outbox_enabled;
+    _Atomic bool flush_pending;
     _Atomic bool reset_pending;
     _Atomic double pending_rate;
     _Atomic double rate;
@@ -508,7 +509,11 @@ void duet_capture_begin_stream(duet_capture *c, double rate) {
 }
 
 void duet_capture_set_local_ring(duet_capture *c, duet_ring *ring) { atomic_store(&c->local_ring, ring); }
-void duet_capture_set_outbox_enabled(duet_capture *c, bool enabled) { atomic_store(&c->outbox_enabled, enabled); }
+void duet_capture_set_outbox_enabled(duet_capture *c, bool enabled) {
+    /* Chunks left from an earlier share must not reach new listeners; the consumer drops them. */
+    if (enabled && !atomic_load(&c->outbox_enabled)) atomic_store(&c->flush_pending, true);
+    atomic_store(&c->outbox_enabled, enabled);
+}
 float duet_capture_level(const duet_capture *c) { return atomic_load(&((duet_capture *)c)->level); }
 double duet_capture_rate(const duet_capture *c) { return atomic_load(&((duet_capture *)c)->rate); }
 
@@ -561,9 +566,12 @@ void duet_capture_push(duet_capture *c, const float *in, uint32_t channels, uint
         if (gap < -20000000) {
             capture_restart(c);
         } else if (gap > 20000000) {
+            /* Renumber from where chunk next_chunk began (or would have begun), so the new data
+               gets the index its timestamp implies and the partial chunk is dropped. */
             double chunk_ns = ns_per_frame * F;
+            uint64_t base_ns = c->staged ? c->staging_host_ns : c->expected_host_ns;
+            c->next_chunk += (uint64_t)llround((double)(int64_t)(host_ns - base_ns) / chunk_ns);
             c->staged = 0;
-            c->next_chunk += (uint64_t)llround((double)gap / chunk_ns) + 1;
         }
     }
     c->have_last = true;
@@ -595,6 +603,9 @@ void duet_capture_push(duet_capture *c, const float *in, uint32_t channels, uint
 
 bool duet_capture_pop(duet_capture *c, duet_chunk *out, uint32_t timeout_ms) {
     for (;;) {
+        if (atomic_exchange(&c->flush_pending, false)) {
+            atomic_store_explicit(&c->tail, atomic_load_explicit(&c->head, memory_order_acquire), memory_order_release);
+        }
         uint32_t tail = atomic_load_explicit(&c->tail, memory_order_relaxed);
         uint32_t head = atomic_load_explicit(&c->head, memory_order_acquire);
         if (head != tail) {

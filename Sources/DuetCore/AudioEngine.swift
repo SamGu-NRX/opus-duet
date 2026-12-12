@@ -34,6 +34,7 @@ public final class AudioEngine: @unchecked Sendable {
         public var outputRunning = false
         public var captureRunning = false
         public var captureRate: Double = 48000
+        public var feed = Feed.local
     }
 
     let localRing: OpaquePointer
@@ -80,9 +81,10 @@ public final class AudioEngine: @unchecked Sendable {
     /// Only runs while output runs, so a muted tap never leaves the Mac silent.
     public func setCapture(_ on: Bool, excluding processes: [AudioObjectID] = []) {
         queue.async { [self] in
+            let changed = exclusions != processes
             exclusions = processes
             if on == wantCapture {
-                if on, tap.isRunning, let excluded = fullExclusions() { tap.updateExclusions(excluded) }
+                if on, changed, tap.isRunning, let excluded = fullExclusions() { tap.updateExclusions(excluded) }
                 return
             }
             wantCapture = on
@@ -102,8 +104,12 @@ public final class AudioEngine: @unchecked Sendable {
     public func setOutbox(_ on: Bool) { duet_capture_set_outbox_enabled(capture, on) }
 
     public func setFeed(_ feed: Feed) {
+        let rate = readings.withLock {
+            $0.feed = feed
+            return $0.captureRate
+        }
         duet_player_set_ring(player, feed == .local ? localRing : networkRing)
-        if feed == .local { duet_player_set_stream_rate(player, readings.withLock { $0.captureRate }) }
+        if feed == .local { duet_player_set_stream_rate(player, rate) }
     }
 
     public func setTiming(offsetNs: Int64, delayNs: Int64) {
@@ -232,11 +238,13 @@ public final class AudioEngine: @unchecked Sendable {
             }
             NSLog("Duet: tap started in %.1f ms", Double(duet_now_ns() - started) / 1e6)
             let rate = tap.sampleRate
-            readings.withLock {
+            let feed = readings.withLock {
                 $0.captureRunning = true
                 $0.captureRate = rate
+                return $0.feed
             }
-            duet_player_set_stream_rate(player, rate)
+            // A tap that finishes starting after a switch to the network feed must not retune it.
+            if feed == .local { duet_player_set_stream_rate(player, rate) }
         } catch {
             NSLog("Duet: tap failed: \(error)")
         }
@@ -290,6 +298,7 @@ public final class AudioEngine: @unchecked Sendable {
         if wantOutput {
             hardware {
                 tap.stop()
+                readings.withLock { $0.captureRunning = false }
                 applyOutput()
                 applyCapture()
             }

@@ -46,7 +46,12 @@ public final class Store: @unchecked Sendable {
                 return
             }
             // Keep an unreadable file for recovery instead of overwriting the user's friends.
-            try? FileManager.default.moveItem(at: url, to: url.appendingPathExtension("unreadable-\(Int(Date().timeIntervalSince1970))"))
+            do {
+                try FileManager.default.moveItem(at: url, to: url.appendingPathExtension("unreadable-\(Int(Date().timeIntervalSince1970))"))
+            } catch {
+                state = StoredState()
+                return
+            }
         }
         state = StoredState()
         save()

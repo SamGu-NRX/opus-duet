@@ -21,7 +21,8 @@ case "devices":
 case "procs":
     Probe.listProcesses()
 case "tap-test":
-    try Probe.tapTest(seconds: Double(option("--seconds") ?? "4") ?? 4)
+    try Probe.tapTest(seconds: Double(option("--seconds") ?? "4") ?? 4,
+                      alsoExclude: (option("--exclude-pids") ?? "").split(separator: ",").compactMap { pid_t($0) })
 case "loop-test":
     Probe.loopTest(seconds: Double(option("--seconds") ?? "5") ?? 5,
                    delayMs: Double(option("--delay") ?? "40") ?? 40,

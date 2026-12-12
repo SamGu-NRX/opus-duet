@@ -13,6 +13,8 @@ public struct NodeConfig: Sendable {
     public var autoAcceptPairing = false
     public var tailnetDiscovery = true
     public var engine = AudioEngine.Overrides()
+    /// Test hook: fraction of outgoing audio datagrams to drop.
+    public var dropAudioFraction = 0.0
 
     public init(name: String, port: UInt16 = 47474, storeURL: URL = Store.defaultURL) {
         self.name = name
@@ -44,6 +46,18 @@ public struct PeerSnapshot: Identifiable, Equatable, Sendable {
     public var listeningToMe: Bool
     public var rttMs: Double?
     public var route: String
+
+    public init(id: PeerID, name: String, trusted: Bool, online: Bool, sharing: Bool, dictating: Bool, listeningToMe: Bool, rttMs: Double?, route: String) {
+        self.id = id
+        self.name = name
+        self.trusted = trusted
+        self.online = online
+        self.sharing = sharing
+        self.dictating = dictating
+        self.listeningToMe = listeningToMe
+        self.rttMs = rttMs
+        self.route = route
+    }
 }
 
 public struct PairPrompt: Equatable, Sendable {
@@ -53,6 +67,14 @@ public struct PairPrompt: Equatable, Sendable {
     public var code: String?
     public var incoming: Bool
     public var stage: Stage
+
+    public init(peer: PeerID, name: String, code: String?, incoming: Bool, stage: Stage) {
+        self.peer = peer
+        self.name = name
+        self.code = code
+        self.incoming = incoming
+        self.stage = stage
+    }
 }
 
 public struct Snapshot: Equatable, Sendable {
@@ -72,6 +94,8 @@ public struct Snapshot: Equatable, Sendable {
     public var nudgeMs = 0.0
     public var volume: Float = 1
     public var notice: String?
+    /// Why this Mac can't tap its own audio right now (sharing and muffle both need it).
+    public var captureBlocked: String?
     public init() {}
 }
 
@@ -133,6 +157,7 @@ public final class Node: @unchecked Sendable {
     private var muffleTarget: Float = 0
     private var notice: String?
     private var noticeUntil: UInt64 = 0
+    private var captureBlocked: String?
 
     private var listenStreamID: UInt32 = 0
     private var listenGeneration: UInt32 = 0
@@ -223,6 +248,13 @@ public final class Node: @unchecked Sendable {
         queue.async { [self] in
             store.update { $0.muffleTogether = on }
             broadcastState()
+            evaluate()
+        }
+    }
+
+    public func setCaptureBlocked(_ reason: String?) {
+        queue.async { [self] in
+            captureBlocked = reason
             evaluate()
         }
     }
@@ -601,6 +633,7 @@ public final class Node: @unchecked Sendable {
             if header.streamID != previousStream || previous.map({ $0.index + 1 != current.index }) ?? false { previous = nil }
             let packet = AudioPacket(streamID: header.streamID, delayNs: header.delayNs, sampleRate: header.rate, chunk: current, previous: previous)
             for target in sendTargets.withLock({ $0 }) {
+                if config.dropAudioFraction > 0, Double.random(in: 0..<1) < config.dropAudioFraction { continue }
                 target.conn.send(content: Wire.encode(.audio(packet), from: me, key: target.key), completion: .idempotent)
             }
             previous = current
@@ -609,6 +642,11 @@ public final class Node: @unchecked Sendable {
     }
 
     // MARK: room logic
+
+    /// Stands in for the dictation monitor in tests and demos.
+    public func simulateDictation(_ on: Bool) {
+        queue.async { [self] in setSelfDictating(on) }
+    }
 
     private func setSelfDictating(_ on: Bool) {
         guard on != selfDictating else { return }
@@ -678,6 +716,10 @@ public final class Node: @unchecked Sendable {
             let releasing = role == .muffling && engine.stats.muffle > 0.01
             if muffleTarget > 0 || releasing { next = .muffling }
         }
+        if captureBlocked != nil {
+            if case .hosting = next { next = .waitingForListeners }
+            if next == .muffling { next = .idle }
+        }
 
         if next != role {
             let hardwareChanges = Self.hardwareShape(next) != Self.hardwareShape(role)
@@ -702,6 +744,7 @@ public final class Node: @unchecked Sendable {
     }
 
     private func apply(role next: Role) {
+        NSLog("Duet: role \(Self.hardwareShape(role)) -> \(Self.hardwareShape(next))")
         let exclusions = dictation?.dictationProcesses() ?? []
         switch next {
         case .idle, .waitingForListeners:
@@ -867,6 +910,10 @@ public final class Node: @unchecked Sendable {
         s.nudgeMs = store.state.nudgeMsByDevice[engine.deviceUID] ?? 0
         s.volume = store.state.volume
         s.notice = notice
+        if engine.stalledSeconds > 3 {
+            s.notice = "macOS audio isn’t responding. Restarting the Mac, or running “sudo killall coreaudiod”, fixes it."
+        }
+        s.captureBlocked = captureBlocked
         s.level = stats.locked ? stats.level : 0
         s.muffle = stats.muffle
         s.syncErrorMs = Double(stats.sync_error_ns) / 1e6

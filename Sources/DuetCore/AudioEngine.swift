@@ -1,6 +1,7 @@
 import CoreAudio
 import DuetDSP
 import Foundation
+import os
 
 /// Owns every real-time object: two rings (one fed by this Mac's tap, one by the network), the
 /// capture chunker, the player and the output unit. Callers pick what feeds the player and what the
@@ -153,7 +154,25 @@ public final class AudioEngine: @unchecked Sendable {
 
     // MARK: hardware
 
-    private func applyCapture() {
+    private let busySince = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    /// How long the current Core Audio call has been blocked. A healthy call takes milliseconds;
+    /// seconds mean coreaudiod has stopped answering, which only a restart of it fixes.
+    public var stalledSeconds: Double {
+        let since = busySince.withLock { $0 }
+        return since == 0 ? 0 : Double(duet_now_ns() &- since) / 1e9
+    }
+
+    private func hardware(_ body: () -> Void) {
+        busySince.withLock { $0 = duet_now_ns() }
+        body()
+        busySince.withLock { $0 = 0 }
+    }
+
+    private func applyCapture() { hardware(applyCaptureNow) }
+    private func applyOutput() { hardware(applyOutputNow) }
+
+    private func applyCaptureNow() {
         if wantCapture {
             do {
                 guard HAL.processObject(pid: getpid()) != nil else {
@@ -161,6 +180,8 @@ public final class AudioEngine: @unchecked Sendable {
                     NSLog("Duet: refusing to tap before this process has an audio object")
                     return
                 }
+                let started = duet_now_ns()
+                defer { NSLog("Duet: tap start took %.1f ms", Double(duet_now_ns() - started) / 1e6) }
                 if let pids = overrides.tapOnlyPIDs {
                     try tap.start(including: pids.compactMap { HAL.processObject(pid: $0) })
                 } else {
@@ -176,7 +197,7 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    private func applyOutput() {
+    private func applyOutputNow() {
         if wantOutput {
             do {
                 try output.start(device: try outputDevice())

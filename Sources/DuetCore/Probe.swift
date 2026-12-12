@@ -4,12 +4,12 @@ import Foundation
 
 /// Command-line checks against the real audio stack, used by duetctl.
 public enum Probe {
-    public static func tapTest(seconds: Double) throws {
+    public static func tapTest(seconds: Double, alsoExclude: [pid_t] = []) throws {
         let capture = duet_capture_create(4096)!
         duet_capture_set_outbox_enabled(capture, true)
         let tap = SystemAudioTap(capture: capture)
         let me = HAL.processObject(pid: getpid())
-        try tap.start(excluding: me.map { [$0] } ?? [])
+        try tap.start(excluding: (me.map { [$0] } ?? []) + alsoExclude.compactMap { HAL.processObject(pid: $0) })
         print("tap running at \(tap.sampleRate) Hz, self process object \(me.map(String.init) ?? "none"), aggregate buffer \(tap.bufferFrames) frames")
         let end = Date().addingTimeInterval(seconds)
         var chunk = duet_chunk()

@@ -13,9 +13,9 @@ import Testing
         let packet = AudioPacket(streamID: 77, delayNs: 95_000_000, sampleRate: 48000,
                                  chunk: AudioChunk(index: 1001, hostNs: 123_456_789_000, pcm: pcm),
                                  previous: AudioChunk(index: 1000, hostNs: 123_454_122_000, pcm: nil))
-        let (sender, message) = try Wire.decode(Wire.encode(.audio(packet), from: me, key: key), key: key)
-        #expect(sender == me)
-        guard case let .audio(p) = message else { Issue.record("wrong type"); return }
+        let decoded = try Wire.decode(Wire.encode(.audio(packet), from: me, key: key, sentMicros: 42), key: key)
+        #expect(decoded.sender == me && decoded.sentMicros == 42)
+        guard case let .audio(p) = decoded.message else { Issue.record("wrong type"); return }
         #expect(p.streamID == 77 && p.delayNs == 95_000_000 && p.sampleRate == 48000)
         #expect(p.chunk.index == 1001 && p.chunk.hostNs == 123_456_789_000 && p.chunk.pcm == pcm)
         #expect(p.previous?.index == 1000 && p.previous?.pcm == nil)
@@ -31,8 +31,8 @@ import Testing
         s.listeningTo = 0x1122_3344_5566_7788
         s.leadNs = 31_000_000
         s.outputName = "Echo Dot"
-        let (_, message) = try Wire.decode(Wire.encode(.state(s), from: me, key: key), key: key)
-        guard case let .state(back) = message else { Issue.record("wrong type"); return }
+        let decoded = try Wire.decode(Wire.encode(.state(s), from: me, key: key), key: key)
+        guard case let .state(back) = decoded.message else { Issue.record("wrong type"); return }
         #expect(back == s)
     }
 
@@ -45,10 +45,13 @@ import Testing
         let unkeyed = Wire.encode(.state(s), from: me, key: nil)
         var tampered = genuine
         tampered[13] ^= 0x01
+        var restamped = genuine
+        restamped[15] ^= 0x01 // the signed send time
         #expect(throws: WireError.badTag) { try Wire.decode(forged, key: key) }
         #expect(throws: WireError.badTag) { try Wire.decode(unkeyed, key: key) }
         #expect(throws: WireError.badTag) { try Wire.decode(tampered, key: key) }
         #expect(throws: WireError.badTag) { try Wire.decode(genuine, key: nil) }
+        #expect(throws: WireError.badTag) { try Wire.decode(restamped, key: key) }
     }
 }
 

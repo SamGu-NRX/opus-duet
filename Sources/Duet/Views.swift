@@ -352,7 +352,7 @@ struct PairCard: View {
     private var title: String {
         let who = model.short(pair.name)
         switch pair.stage {
-        case .waitingForReply: return "Asking \(who)…"
+        case .waitingForReply: return pair.incoming ? "\(who) wants to pair" : "Asking \(who)…"
         case .compareCode: return pair.incoming ? "\(who) wants to pair" : "Check the code on \(who)’s Mac"
         case .done: return "Paired with \(who)"
         case .declined: return "\(who) didn’t pair"

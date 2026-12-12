@@ -41,8 +41,10 @@ public struct AudioPacket: Sendable {
 
 public enum Message: Sendable {
     case hello(name: String, reply: Bool)
-    case pairRequest(name: String, publicKey: Data)
+    /// The initiator commits to its key first, so a man in the middle can't grind keys until the code matches.
+    case pairRequest(name: String, commitment: Data)
     case pairChallenge(name: String, publicKey: Data)
+    case pairReveal(publicKey: Data)
     case pairConfirm(proof: Data)
     case pairDecline
     case unpair
@@ -59,6 +61,7 @@ public enum Message: Sendable {
         case .pairConfirm: 4
         case .pairDecline: 5
         case .unpair: 6
+        case .pairReveal: 7
         case .state: 10
         case .ping: 11
         case .pong: 12
@@ -67,7 +70,7 @@ public enum Message: Sendable {
     }
 
     /// Discovery and the pairing handshake travel before a shared key exists.
-    var needsKey: Bool { type >= 6 }
+    var needsKey: Bool { Wire.keyedTypes.contains(type) }
 }
 
 public enum WireError: Error, Equatable {
@@ -81,19 +84,27 @@ public enum Wire {
     static let version: UInt8 = 1
     static let tagLength = 8
     static let chunkBytes = Int(DUET_CHUNK_SAMPLES) * 2
+    static let keyedTypes: Set<UInt8> = [6, 10, 11, 12, 20]
 
-    public static func encode(_ message: Message, from sender: PeerID, key: SymmetricKey?) -> Data {
+    /// Wall-clock microseconds. Keyed messages carry it under the HMAC so a captured datagram
+    /// can't be replayed later; Macs keep their clocks within a second through NTP.
+    public static func nowMicros() -> UInt64 { UInt64(Date().timeIntervalSince1970 * 1e6) }
+
+    public static func encode(_ message: Message, from sender: PeerID, key: SymmetricKey?, sentMicros: UInt64 = Wire.nowMicros()) -> Data {
         var w = Writer()
         w.bytes(magic)
         w.u8(version)
         w.u8(message.type)
         w.u64(sender.raw)
+        if message.needsKey { w.u64(sentMicros) }
         switch message {
         case let .hello(name, reply):
             w.string(name)
             w.u8(reply ? 1 : 0)
         case let .pairRequest(name, key), let .pairChallenge(name, key):
             w.string(name)
+            w.data(key)
+        case let .pairReveal(key):
             w.data(key)
         case let .pairConfirm(proof):
             w.data(proof)
@@ -148,24 +159,35 @@ public enum Wire {
         return (PeerID(raw: try r.u64()), data[data.startIndex + 3])
     }
 
-    public static func decode(_ data: Data, key: SymmetricKey?) throws -> (sender: PeerID, message: Message) {
+    public struct Decoded {
+        public var sender: PeerID
+        public var message: Message
+        /// Sender's wall clock for keyed messages, nil for the unkeyed handshake.
+        public var sentMicros: UInt64?
+    }
+
+    public static func decode(_ data: Data, key: SymmetricKey?) throws -> Decoded {
         let (sender, type) = try peek(data)
         var body = data
-        if type >= 6 {
-            guard let key, data.count >= 12 + tagLength else { throw WireError.badTag }
+        let keyed = keyedTypes.contains(type)
+        if keyed {
+            guard let key, data.count >= 20 + tagLength else { throw WireError.badTag }
             body = data.prefix(data.count - tagLength)
             let expected = HMAC<SHA256>.authenticationCode(for: body, using: key)
             guard Data(expected.prefix(tagLength)) == data.suffix(tagLength) else { throw WireError.badTag }
         }
         var r = Reader(data: body, at: 12)
+        let sentMicros = keyed ? try r.u64() : nil
         let message: Message
         switch type {
         case 1:
             message = .hello(name: try r.string(), reply: try r.u8() == 1)
         case 2:
-            message = .pairRequest(name: try r.string(), publicKey: try r.data(32))
+            message = .pairRequest(name: try r.string(), commitment: try r.data(32))
         case 3:
             message = .pairChallenge(name: try r.string(), publicKey: try r.data(32))
+        case 7:
+            message = .pairReveal(publicKey: try r.data(32))
         case 4:
             message = .pairConfirm(proof: try r.data(tagLength))
         case 5:
@@ -198,7 +220,7 @@ public enum Wire {
         default:
             throw WireError.unknownType(type)
         }
-        return (sender, message)
+        return Decoded(sender: sender, message: message, sentMicros: sentMicros)
     }
 
     private static func readChunk(_ r: inout Reader) throws -> AudioChunk {

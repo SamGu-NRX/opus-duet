@@ -21,6 +21,10 @@ public enum Pairing {
         return String(format: "%04u", n)
     }
 
+    public static func commitment(_ publicKey: Data) -> Data {
+        Data(SHA256.hash(data: Data("opus-duet commit".utf8) + publicKey))
+    }
+
     public static func proof(_ key: SymmetricKey) -> Data {
         Data(HMAC<SHA256>.authenticationCode(for: Data("confirm".utf8), using: key).prefix(8))
     }

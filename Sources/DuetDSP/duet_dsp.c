@@ -138,7 +138,7 @@ typedef struct {
     float z1, z2;
 } biquad_state;
 
-#define SYNC_SEEK_THRESHOLD_NS 20e6
+#define SYNC_SEEK_THRESHOLD_NS 8e6
 #define SYNC_GAIN_PER_SECOND 0.6
 #define SYNC_MAX_ADJUST 0.003
 #define CROSSFADE_FRAMES 64

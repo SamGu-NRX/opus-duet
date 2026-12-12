@@ -112,6 +112,7 @@ public final class Node: @unchecked Sendable {
         var state = PeerState()
         var clock = ClockSync()
         var lateSeen: UInt32 = 0
+        var lastControlMicros: UInt64 = 0
         var route = ""
 
         init(id: PeerID, name: String) {
@@ -149,6 +150,7 @@ public final class Node: @unchecked Sendable {
     private var shareClaim: UInt32 = 0
     private var shareBase = UInt32.random(in: 1...UInt32.max)
     private var role = Role.idle
+    private var roleSince: UInt64 = 0
     private var delayNs: Int64 = 0
     private var extraMarginNs: Int64 = 0
     private var lastMarginBump: UInt64 = 0
@@ -164,8 +166,15 @@ public final class Node: @unchecked Sendable {
     private var listenDelayNs: Int64 = 0
     private var lateChunks: UInt32 = 0
 
+    struct IncomingPair {
+        var peer: PeerID
+        var key: Curve25519.KeyAgreement.PrivateKey
+        var commitment: Data
+        var shared: SymmetricKey?
+    }
+
     private var outgoingPair: (peer: PeerID, key: Curve25519.KeyAgreement.PrivateKey, shared: SymmetricKey?)?
-    private var incomingPair: (peer: PeerID, shared: SymmetricKey, code: String)?
+    private var incomingPair: IncomingPair?
     private var pairPrompt: PairPrompt?
     private var pairPromptUntil: UInt64 = 0
 
@@ -192,6 +201,7 @@ public final class Node: @unchecked Sendable {
             engine.onDeviceChange = { [weak self] in
                 self?.queue.async { self?.applyNudge(); self?.evaluate() }
             }
+            engine.announceDevice()
             startNetwork()
             startSender()
             dictation = DictationMonitor { [weak self] active in
@@ -283,8 +293,8 @@ public final class Node: @unchecked Sendable {
             let key = Pairing.newKeyPair()
             outgoingPair = (id, key, nil)
             pairPrompt = PairPrompt(peer: id, name: peer.name, code: nil, incoming: false, stage: .waitingForReply)
-            pairPromptUntil = duet_now_ns() + 60_000_000_000
-            send(.pairRequest(name: config.name, publicKey: key.publicKey.rawRepresentation), to: peer)
+            pairPromptUntil = duet_now_ns() + 90_000_000_000
+            send(.pairRequest(name: config.name, commitment: Pairing.commitment(key.publicKey.rawRepresentation)), to: peer)
             publish()
         }
     }
@@ -293,9 +303,9 @@ public final class Node: @unchecked Sendable {
         queue.async { [self] in
             guard let incoming = incomingPair, incoming.peer == id, let peer = peers[incoming.peer] else { return }
             incomingPair = nil
-            if accept {
-                trust(peer, key: incoming.shared)
-                let proof = Pairing.proof(incoming.shared)
+            if accept, let shared = incoming.shared {
+                trust(peer, key: shared)
+                let proof = Pairing.proof(shared)
                 for delay in [0, 150, 400] {
                     queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in self?.send(.pairConfirm(proof: proof), to: peer) }
                 }
@@ -313,6 +323,7 @@ public final class Node: @unchecked Sendable {
     public func dismissPair() {
         queue.async { [self] in
             if let out = outgoingPair, let peer = peers[out.peer] { send(.pairDecline, to: peer) }
+            if let incoming = incomingPair, let peer = peers[incoming.peer] { send(.pairDecline, to: peer) }
             outgoingPair = nil
             incomingPair = nil
             pairPrompt = nil
@@ -325,6 +336,8 @@ public final class Node: @unchecked Sendable {
             if let peer = peers[id] {
                 send(.unpair, to: peer)
                 peer.key = nil
+                peer.state = PeerState()
+                peer.lastControlMicros = 0
             }
             store.update { $0.friends[id.raw] = nil }
             evaluate()
@@ -452,20 +465,47 @@ public final class Node: @unchecked Sendable {
         let now = duet_now_ns()
         let known = peers[sender]
         let key = known?.key ?? store.key(for: sender)
-        guard let (_, message) = try? Wire.decode(data, key: type >= 6 ? key : nil) else { return }
+        guard let decoded = try? Wire.decode(data, key: key) else { return }
+        let message = decoded.message
 
         let peer: Peer
         if let known {
             peer = known
         } else {
+            let strangers = peers.values.filter { $0.key == nil }.count
+            if key == nil, strangers >= 24 { return }
             peer = Peer(id: sender, name: store.state.friends[sender.raw]?.name ?? "Mac")
-            peer.key = store.key(for: sender)
+            peer.key = key
             peers[sender] = peer
         }
-        if peer.conn == nil || type >= 6 || peer.key == nil || now &- peer.lastHeard > 3_000_000_000 {
-            if peer.conn !== conn {
-                peer.conn = conn
-                peer.route = Self.routeName(conn)
+
+        // A friend's liveness, address and state come only from messages signed with the pair key,
+        // and each signed message must be newer than the last one, so captured datagrams can't be replayed.
+        let authenticated = decoded.sentMicros != nil
+        if peer.key != nil {
+            guard authenticated, let sent = decoded.sentMicros else {
+                if case let .hello(_, reply) = message, !reply {
+                    sendRaw(.hello(name: config.name, reply: true), on: conn, key: nil)
+                    sendRaw(.state(currentState()), on: conn, key: peer.key)
+                }
+                return
+            }
+            let wall = Wire.nowMicros()
+            guard sent + 120_000_000 > wall, sent < wall + 120_000_000 else { return }
+            if case .audio = message {
+                guard sent + 3_000_000 > peer.lastControlMicros else { return }
+            } else {
+                guard sent > peer.lastControlMicros else { return }
+                peer.lastControlMicros = sent
+            }
+        }
+        if peer.conn !== conn, peer.key == nil || authenticated {
+            peer.conn = conn
+            peer.route = Self.routeName(conn)
+            if peer.key != nil, case let .hostPort(host, _) = conn.endpoint,
+               let address = "\(host)".split(separator: "%").first.map(String.init),
+               store.state.friends[sender.raw]?.lastAddress != address {
+                store.update { $0.friends[sender.raw]?.lastAddress = address }
             }
         }
         let wasOnline = peer.online(now)
@@ -486,22 +526,15 @@ public final class Node: @unchecked Sendable {
         case let .hello(name, reply):
             peer.name = name
             if !reply { sendRaw(.hello(name: config.name, reply: true), on: conn, key: nil) }
-            if peer.key != nil {
-                send(.state(currentState()), to: peer)
-                if case let .hostPort(host, _) = conn.endpoint {
-                    let address = "\(host)".split(separator: "%").first.map(String.init)
-                    if let address, store.state.friends[sender.raw]?.lastAddress != address {
-                        store.update { $0.friends[sender.raw]?.lastAddress = address }
-                    }
-                }
-            }
-            if !wasOnline { evaluate() }
-        case let .pairRequest(name, publicKey):
+            publish()
+        case let .pairRequest(name, commitment):
             peer.name = name
-            handlePairRequest(from: peer, publicKey: publicKey)
+            handlePairRequest(from: peer, commitment: commitment)
         case let .pairChallenge(name, publicKey):
             peer.name = name
             handlePairChallenge(from: peer, publicKey: publicKey)
+        case let .pairReveal(publicKey):
+            handlePairReveal(from: peer, publicKey: publicKey)
         case let .pairConfirm(proof):
             guard let out = outgoingPair, out.peer == peer.id, let shared = out.shared, proof == Pairing.proof(shared) else { return }
             outgoingPair = nil
@@ -523,30 +556,46 @@ public final class Node: @unchecked Sendable {
             publish()
         case .unpair:
             peer.key = nil
+            peer.state = PeerState()
             store.update { $0.friends[peer.id.raw] = nil }
             evaluate()
         }
     }
 
-    private func handlePairRequest(from peer: Peer, publicKey: Data) {
+    private func handlePairRequest(from peer: Peer, commitment: Data) {
+        guard peer.key == nil else { return } // a friend must be forgotten before pairing again
+        if let out = outgoingPair, out.peer == peer.id {
+            // Both pressed Pair at once: the lower id answers, the higher id keeps its request.
+            if me.raw > peer.id.raw { return }
+            outgoingPair = nil
+        }
         let mine = Pairing.newKeyPair()
-        guard let shared = try? Pairing.sharedKey(mine: mine, theirs: publicKey, ids: (me, peer.id)) else { return }
-        let code = Pairing.code(shared)
-        incomingPair = (peer.id, shared, code)
-        pairPrompt = PairPrompt(peer: peer.id, name: peer.name, code: code, incoming: true, stage: .compareCode)
+        incomingPair = IncomingPair(peer: peer.id, key: mine, commitment: commitment)
+        pairPrompt = PairPrompt(peer: peer.id, name: peer.name, code: nil, incoming: true, stage: .waitingForReply)
         pairPromptUntil = duet_now_ns() + 90_000_000_000
         send(.pairChallenge(name: config.name, publicKey: mine.publicKey.rawRepresentation), to: peer)
-        if config.autoAcceptPairing {
-            queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in self?.respondToPair(peer.id, accept: true) }
-        }
         publish()
     }
 
     private func handlePairChallenge(from peer: Peer, publicKey: Data) {
-        guard let out = outgoingPair, out.peer == peer.id,
+        guard let out = outgoingPair, out.peer == peer.id, out.shared == nil,
               let shared = try? Pairing.sharedKey(mine: out.key, theirs: publicKey, ids: (me, peer.id)) else { return }
         outgoingPair = (out.peer, out.key, shared)
         pairPrompt = PairPrompt(peer: peer.id, name: peer.name, code: Pairing.code(shared), incoming: false, stage: .compareCode)
+        send(.pairReveal(publicKey: out.key.publicKey.rawRepresentation), to: peer)
+        publish()
+    }
+
+    private func handlePairReveal(from peer: Peer, publicKey: Data) {
+        guard var incoming = incomingPair, incoming.peer == peer.id, incoming.shared == nil,
+              Pairing.commitment(publicKey) == incoming.commitment,
+              let shared = try? Pairing.sharedKey(mine: incoming.key, theirs: publicKey, ids: (me, peer.id)) else { return }
+        incoming.shared = shared
+        incomingPair = incoming
+        pairPrompt = PairPrompt(peer: peer.id, name: peer.name, code: Pairing.code(shared), incoming: true, stage: .compareCode)
+        if config.autoAcceptPairing {
+            queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in self?.respondToPair(peer.id, accept: true) }
+        }
         publish()
     }
 
@@ -726,6 +775,7 @@ public final class Node: @unchecked Sendable {
             let hardwareChanges = Self.hardwareShape(next) != Self.hardwareShape(role)
             if hardwareChanges { apply(role: next) }
             let announce = role.listeningTo != next.listeningTo
+            if hardwareChanges { roleSince = now }
             role = next
             if announce { broadcastState() }
         }
@@ -788,6 +838,8 @@ public final class Node: @unchecked Sendable {
     /// Picks the shared playout delay: the slowest participant's output lead, plus capture time,
     /// plus a network margin that grows when a listener reports chunks arriving too late.
     private func updateHosting(_ friends: [Peer]) {
+        // The delay depends on this Mac's output lead, which is only known once the output runs.
+        guard engine.current.outputRunning else { return }
         let now = duet_now_ns()
         let listeners = friends.filter { $0.state.listeningTo == me.raw }
         for l in listeners where l.state.lateChunks > l.lateSeen {
@@ -819,6 +871,12 @@ public final class Node: @unchecked Sendable {
             incomingPair = nil
         }
         if notice != nil, now > noticeUntil { notice = nil }
+        for peer in peers.values where !peer.online(now) {
+            if peer.state != PeerState() { peer.state = PeerState() }
+            if peer.key == nil, now &- peer.lastHeard > 30_000_000_000, incomingPair?.peer != peer.id, outgoingPair?.peer != peer.id {
+                peers[peer.id] = nil
+            }
+        }
 
         let session: Set<PeerID> = {
             switch role {
@@ -838,7 +896,7 @@ public final class Node: @unchecked Sendable {
                 sendRaw(.hello(name: config.name, reply: false), on: conn, key: nil)
             }
             evaluate()
-        } else if role == .muffling || muffleTarget > 0 {
+        } else if role == .muffling || muffleTarget > 0 || (delayNs == 0 && { if case .hosting = role { return true } else { return false } }()) {
             evaluate()
         } else {
             publish()
@@ -906,6 +964,11 @@ public final class Node: @unchecked Sendable {
         s.nudgeMs = store.state.nudgeMsByDevice[engine.deviceUID] ?? 0
         s.volume = store.state.volume
         s.notice = notice
+        let hw = engine.current
+        if role == .muffling || { if case .hosting = role { return true } else { return false } }(),
+           hw.outputRunning, !hw.captureRunning, now &- roleSince > 2_500_000_000 {
+            s.notice = "Duet can’t hear this Mac. Turn Duet on in System Settings › Privacy & Security › Screen & System Audio Recording."
+        }
         if engine.stalledSeconds > 3 {
             s.notice = "macOS audio isn’t responding. Restarting the Mac, or running “sudo killall coreaudiod”, fixes it."
         }

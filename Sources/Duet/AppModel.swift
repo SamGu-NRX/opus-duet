@@ -1,6 +1,7 @@
 import AppKit
 import DuetCore
 import ServiceManagement
+import SystemConfiguration
 import SwiftUI
 
 @MainActor
@@ -23,7 +24,7 @@ final class AppModel: ObservableObject {
     }
 
     init() {
-        let name = Host.current().localizedName ?? "Mac"
+        let name = (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "Mac"
         node = Node(config: NodeConfig(name: name))
         node.onSnapshot = { [weak self] s in
             Task { @MainActor in self?.apply(s) }

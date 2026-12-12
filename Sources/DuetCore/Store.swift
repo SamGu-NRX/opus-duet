@@ -18,6 +18,20 @@ public struct StoredState: Codable, Sendable {
     public var volume: Float = 1.0
 
     public init() {}
+
+    /// Fields missing from an older file keep their defaults, so adding a setting never wipes
+    /// someone's identity and friends.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let fresh = StoredState()
+        id = try c.decode(PeerID.self, forKey: .id)
+        friends = try c.decodeIfPresent([UInt64: Friend].self, forKey: .friends) ?? fresh.friends
+        listenAlong = try c.decodeIfPresent(Bool.self, forKey: .listenAlong) ?? fresh.listenAlong
+        muffleTogether = try c.decodeIfPresent(Bool.self, forKey: .muffleTogether) ?? fresh.muffleTogether
+        nudgeMsByDevice = try c.decodeIfPresent([String: Double].self, forKey: .nudgeMsByDevice) ?? fresh.nudgeMsByDevice
+        manualAddresses = try c.decodeIfPresent([String].self, forKey: .manualAddresses) ?? fresh.manualAddresses
+        volume = try c.decodeIfPresent(Float.self, forKey: .volume) ?? fresh.volume
+    }
 }
 
 public final class Store: @unchecked Sendable {
@@ -26,12 +40,16 @@ public final class Store: @unchecked Sendable {
 
     public init(url: URL) {
         self.url = url
-        if let data = try? Data(contentsOf: url), let decoded = try? JSONDecoder().decode(StoredState.self, from: data) {
-            state = decoded
-        } else {
-            state = StoredState()
-            save()
+        if let data = try? Data(contentsOf: url) {
+            if let decoded = try? JSONDecoder().decode(StoredState.self, from: data) {
+                state = decoded
+                return
+            }
+            // Keep an unreadable file for recovery instead of overwriting the user's friends.
+            try? FileManager.default.moveItem(at: url, to: url.appendingPathExtension("unreadable-\(Int(Date().timeIntervalSince1970))"))
         }
+        state = StoredState()
+        save()
     }
 
     public static var defaultURL: URL {

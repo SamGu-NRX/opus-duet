@@ -123,6 +123,14 @@ public final class AudioEngine: @unchecked Sendable {
     public func setMuffle(_ amount: Float) { duet_player_set_muffle(player, amount) }
     public func setGain(_ gain: Float) { duet_player_set_gain(player, gain) }
 
+    /// Reads the current output device and reports it through `onDeviceChange`.
+    public func announceDevice() {
+        queue.async { [self] in
+            refreshDevice()
+            onDeviceChange?()
+        }
+    }
+
     /// Waits (bounded) for queued hardware work, for orderly shutdown.
     public func drain(timeout: TimeInterval) {
         let done = DispatchSemaphore(value: 0)

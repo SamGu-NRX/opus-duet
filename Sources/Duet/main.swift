@@ -83,9 +83,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.contentView = effect
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
-        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak panel] _ in
-            MainActor.assumeIsolated { panel?.orderOut(nil) }
-        }
         return panel
     }
 

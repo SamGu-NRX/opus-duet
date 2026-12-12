@@ -155,6 +155,7 @@ public final class Node: @unchecked Sendable {
     private var extraMarginNs: Int64 = 0
     private var lastMarginBump: UInt64 = 0
     private var selfDictating = false
+    private var dictationReplaying = false
     private var muffleTarget: Float = 0
     private var notice: String?
     private var noticeUntil: UInt64 = 0
@@ -204,8 +205,12 @@ public final class Node: @unchecked Sendable {
             engine.announceDevice()
             startNetwork()
             startSender()
-            dictation = DictationMonitor { [weak self] active in
-                self?.queue.async { self?.setSelfDictating(active) }
+            dictation = DictationMonitor { [weak self] activity in
+                self?.queue.async {
+                    self?.dictationReplaying = activity.replaying
+                    self?.setSelfDictating(activity.dictating)
+                    self?.evaluate()
+                }
             }
             let t = DispatchSource.makeTimerSource(queue: queue)
             t.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
@@ -781,6 +786,10 @@ public final class Node: @unchecked Sendable {
         }
         if case .hosting = role { updateHosting(friends) }
         if role == .muffling { engine.setTiming(offsetNs: 0, delayNs: engine.requiredLeadNs + 45_000_000) }
+        // While this Mac shares and its own SuperWhisper muffles, SuperWhisper already replays the
+        // music here live; Duet's delayed copy would play as an echo, so it steps aside locally.
+        let hosting: Bool = if case .hosting = role { true } else { false }
+        engine.setGain(hosting && selfDictating && dictationReplaying ? 0 : store.state.volume)
         engine.setMuffle(muffleTarget)
         publish()
     }

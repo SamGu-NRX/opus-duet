@@ -59,17 +59,18 @@ Pair once. After that the Macs reconnect on their own.
 
 ## Measured
 
-All on one MacBook Pro (macOS 26.6) with two Duet nodes as separate processes over UDP, playing to a silent virtual device. A third process tapped both nodes' output and compared click onsets on the host clock.
+All on one MacBook Pro (macOS 26.6) with two Duet nodes as separate processes over UDP, playing to a silent virtual device. A third process tapped both nodes' output and compared click onsets on the host clock. `scripts/verify-sync.sh <virtual-device-uid>` reruns it.
 
 | Check | Result |
 | --- | --- |
-| Playback offset between host and listener, 98.8 s clock skew injected | median 0.02 ms, worst 0.04 ms over 12 clicks |
-| Same with 123 s skew, earlier build | median 0.19 ms, worst 0.9 ms |
+| Playback offset between host and listener, 31 s clock skew, 1% packets dropped | median 0.000 ms, worst 0.021 ms over 12 clicks |
+| Same with 42 s skew and 2% dropped | median 0.024 ms, worst 0.045 ms |
 | Muffle reaching the sharing Mac after a listener starts dictating | under 100 ms |
 | 10% of audio packets dropped on purpose | 2 to 4 lost chunks a second (each 2.7 ms) |
-| Unit tests: sync across 48 kHz to 44.1 kHz with 150 ppm drift, muffle depth, message auth | 9 pass |
+| The installed app, muffling while a friend's node dictates | replays this Mac's audio through the filter, then releases the tap |
+| Unit tests: sync across 48 kHz to 44.1 kHz with 150 ppm drift, muffle depth, message auth and replay stamps | 9 pass |
 
-Not yet measured: two physical Macs in one room, and acoustic sync through Bluetooth speakers. Those need the Timing slider described above.
+Not yet measured: two physical Macs in one room, acoustic sync through Bluetooth speakers (that is what the Timing slider is for), and SuperWhisper's own dictation toggling Duet live. Duet reads SuperWhisper's microphone state the same way it read the test node's simulated dictation, but I didn't start a real dictation at 4 a.m. next to a sleeping owner.
 
 ## Build
 

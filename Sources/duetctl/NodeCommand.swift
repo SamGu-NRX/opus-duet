@@ -21,6 +21,7 @@ func runNode() {
     let wantPair = CommandLine.arguments.contains("--pair")
     let wantShare = CommandLine.arguments.contains("--share")
     if let muffle = option("--muffle-together") { node.setMuffleTogether(muffle == "on") }
+    if let gain = option("--gain").flatMap(Float.init) { node.setVolume(gain) }
     let end = Date().addingTimeInterval(Double(option("--seconds") ?? "10") ?? 10)
     var paired = false, shared = false
     let start = Date()
